@@ -1,10 +1,10 @@
 ---
 import { existsSync, readFileSync } from 'node:fs';
-import { BOARDS, PCB_PATH, boardFiles } from '../pcb.mjs';
+import { BOARDS, HOLDER_FILE, HOLDER_PATH, PCB_PATH, boardFiles } from '../pcb.mjs';
 
 interface Props {
   board: (typeof BOARDS)[number];
-  kind: 'project' | 'design' | 'photos' | 'kit' | 'uploads' | 'bundle';
+  kind: 'project' | 'design' | 'photos' | 'holder' | 'kit' | 'uploads' | 'bundle';
 }
 
 const { board, kind } = Astro.props;
@@ -15,6 +15,9 @@ const downloads = `/${base}`;
 const repo = 'https://github.com/physiclaw/PhysiClaw';
 const marker = `public/${PCB_PATH}/.release-version`;
 const ref = kind === 'project' && existsSync(marker) ? readFileSync(marker, 'utf8').trim() : 'main';
+const holder = kind === 'holder' && !existsSync(`public/${HOLDER_PATH}`)
+  ? `${repo}/releases/download/physiclaw-pcb-v1.0/${HOLDER_FILE}`
+  : `/${HOLDER_PATH}`;
 
 const links = {
   project: [[zh ? 'KiCad 工程' : 'KiCad project', `${repo}/tree/${ref}/pcb/${board}/kicad`]],
@@ -23,6 +26,7 @@ const links = {
     [zh ? '原理图' : 'Schematic', `${page}/schematic/`],
   ],
   photos: [[zh ? '查看相册' : 'View gallery', `${page}/gallery/`]],
+  holder: [['STEP', holder]],
   kit: [[kit, `${downloads}/${kit}`]],
   uploads: [
     ['Gerber', `${downloads}/${jlc.gerbers}`],
@@ -32,14 +36,12 @@ const links = {
   bundle: [[zh ? '下载 ZIP' : 'Download ZIP', `${downloads}/${bundle}`]],
 }[kind];
 const external = { target: '_blank', rel: 'noopener noreferrer' };
-const download = ['kit', 'bundle', 'uploads'].includes(kind);
+const download = ['kit', 'bundle', 'uploads', 'holder'].includes(kind);
 ---
 
-<span class="pcb-files">
-  {links.map(([label, href], i) => (
-    <>{i > 0 && ' · '}<a href={href} {...(kind === 'project' ? external : {})} download={download}>{label}</a></>
-  ))}
-</span>
+<span class="pcb-files">{links.map(([label, href], i) => (
+  <>{i > 0 && ' · '}<a href={href} {...(kind === 'project' ? external : {})} download={download}>{label}</a></>
+))}</span>
 
 <style>
   :global(.sl-markdown-content table:has(.pcb-files)) {

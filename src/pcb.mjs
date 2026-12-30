@@ -1,5 +1,7 @@
 export const BOARDS = /** @type {const} */ (['PCW-MC-01', 'PCW-MC-R5']);
 export const PCB_PATH = 'hardware/pcb';
+export const HOLDER_FILE = 'mc_pcb_holder_x2.step';
+export const HOLDER_PATH = `${PCB_PATH}/holder/${HOLDER_FILE}`;
 
 /** Shared names for the release extractor and the links in the PCB chapter.
  * @param {string} board

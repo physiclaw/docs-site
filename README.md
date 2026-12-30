@@ -82,7 +82,8 @@ omit the extrusion drawings.
 
 Each [PCB release](https://github.com/physiclaw/PhysiClaw/tree/main/pcb#pcb-releases)
 (`physiclaw-pcb-vX.Y`) includes `PCW-MC-01.zip` and `PCW-MC-R5.zip`.
-The site uses the same release tag for the KiCad projects and downloads.
+KiCad projects and board ZIPs use the latest PCB tag. The shared bracket
+comes from the latest PCB release containing `mc_pcb_holder_x2.step`.
 
 Use `<PcbFiles board="PCW-MC-01" kind="design" />` in MDX to link to the routing
 and schematic in the reader’s language. Set `board="PCW-MC-R5"` for the other board.
@@ -92,6 +93,7 @@ and schematic in the reader’s language. Set `board="PCW-MC-R5"` for the other 
 | `design` | `/<lang>/hardware/pcb/pcw-mc-01/routing/` and `/<lang>/hardware/pcb/pcw-mc-01/schematic/` |
 | `project` | KiCad project on GitHub at the selected tag |
 | `photos` | `/<lang>/hardware/pcb/pcw-mc-01/gallery/` |
+| `holder` | `/hardware/pcb/holder/mc_pcb_holder_x2.step` for both boards |
 | `bundle` | `/hardware/pcb/pcw-mc-01/PCW-MC-01.zip` |
 | `kit` | `/hardware/pcb/pcw-mc-01/PCW-MC-01-JLC.zip` |
 | `uploads` | Individual Gerber ZIP, BOM and CPL files |
@@ -101,7 +103,8 @@ only the Gerber archive, BOM, CPL and panel image from `jlc/`, with no enclosing
 
 To preview local bundles, run `make pcb-bundle` in PhysiClaw after building both
 boards. Then run `PHYSICLAW_PCB_DIR=../PhysiClaw/release-bundle/pcb pnpm dev` in
-`docs-site/`. With local ZIPs, KiCad links point to `main`.
+`docs-site/`. With local ZIPs, KiCad links point to `main`. Place the STEP
+beside the ZIPs to preview it locally, or omit it to use the PCB v1.0 download.
 
 ### Galleries
 
@@ -132,7 +135,7 @@ digests when GitHub provides them.
 | Variable | Effect |
 | --- | --- |
 | `PHYSICLAW_RELEASE_TAG` | Pin the hardware release, e.g. `physiclaw-hardware-v0.25` |
-| `PHYSICLAW_PCB_DIR` | Read both board ZIPs from a local directory |
+| `PHYSICLAW_PCB_DIR` | Local directory with both board ZIPs and an optional STEP file |
 | `GITHUB_TOKEN` or `GH_TOKEN` | Authenticate GitHub API requests |
 | `FETCH_RELEASE_FORCE=1` | Download fresh copies |
 | `SKIP_FETCH_RELEASE=1` | Skip release requests while still processing local board ZIPs |

@@ -14,7 +14,7 @@ import { pipeline } from 'node:stream/promises';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildZip } from './zip.mjs';
-import { BOARDS, PCB_PATH, boardFiles } from '../src/pcb.mjs';
+import { BOARDS, HOLDER_FILE, HOLDER_PATH, PCB_PATH, boardFiles } from '../src/pcb.mjs';
 
 export const REPO = process.env.PHYSICLAW_REPO || 'physiclaw/PhysiClaw';
 export const TAG_PREFIX = 'physiclaw-hardware-v';
@@ -94,10 +94,11 @@ export function compareVersions(a, b) {
 /**
  * Pick the highest published version in one release series.
  * @param {Array<{tag_name: string, draft?: boolean, prerelease?: boolean, assets?: any[]}>} releases
- * @param {{ prefix?: string, allowPrerelease?: boolean }} [opts]
+ * @param {{ prefix?: string, allowPrerelease?: boolean, assetName?: string }} [opts]
  * @returns {object | null}
  */
-export function pickLatestRelease(releases, { prefix = TAG_PREFIX, allowPrerelease = false } = {}) {
+export function pickLatestRelease(releases, opts = {}) {
+  const { prefix = TAG_PREFIX, allowPrerelease = false, assetName } = opts;
   let best = null;
   let bestVer = null;
   for (const rel of releases || []) {
@@ -105,6 +106,7 @@ export function pickLatestRelease(releases, { prefix = TAG_PREFIX, allowPrerelea
     if (rel.prerelease && !allowPrerelease) continue;
     const ver = parseHardwareVersion(rel.tag_name, prefix);
     if (!ver) continue;
+    if (assetName && !rel.assets?.some((asset) => asset.name === assetName)) continue;
     if (!bestVer || compareVersions(ver, bestVer) > 0) {
       best = rel;
       bestVer = ver;
@@ -578,6 +580,7 @@ function boardPaths(publicDir, board) {
 export function pcbArtifactsPresent(publicDir = PUBLIC, release) {
   const cached = readVersion(join(publicDir, PCB_PATH, '.release-version'));
   if (!cached || (release && cached !== release.tag_name)) return false;
+  if (cached !== 'main' && !hasFile(join(publicDir, HOLDER_PATH))) return false;
   return BOARDS.every((board) => {
     const { downloads, bundle, kit, jlcFiles, viewers } = boardPaths(publicDir, board);
     return [bundle, kit].every(hasFile)
@@ -617,6 +620,13 @@ export async function servePcbBundles(dir, { publicDir = PUBLIC, cache = CACHE, 
       (html) => html.replaceAll('pcb-routing.en.html#', '../routing/#'),
     );
   }
+
+  // Local previews may contain only the two board ZIPs.
+  const source = join(dir, HOLDER_FILE);
+  const target = join(publicDir, HOLDER_PATH);
+  if (tag === 'main' && !hasFile(source)) await rm(target, { force: true });
+  else await copyInto(source, target);
+
   await writeFile(join(publicDir, PCB_PATH, '.release-version'), tag + '\n');
 }
 
@@ -625,12 +635,16 @@ async function fetchPcbs(releases, force) {
   if (!release) {
     throw new Error(`no release matching "${PCB_PREFIX}*" found in ${REPO}`);
   }
+  const holderRelease = pickLatestRelease(releases, { prefix: PCB_PREFIX, assetName: HOLDER_FILE });
+  if (!holderRelease) throw new Error(`No published PCB release contains ${HOLDER_FILE}`);
+
   const assets = BOARDS.map((board) => {
-    const { bundle } = boardPaths(PUBLIC, board);
-    return { bundle, asset: pickAsset(release, basename(bundle)) };
+    const file = boardPaths(PUBLIC, board).bundle;
+    return { file, asset: pickAsset(release, basename(file)) };
   });
+  assets.push({ file: join(PUBLIC, HOLDER_PATH), asset: pickAsset(holderRelease, HOLDER_FILE) });
   if (!force && pcbArtifactsPresent(PUBLIC, release)) {
-    const valid = await Promise.all(assets.map(({ bundle, asset }) => matchesAsset(bundle, asset)));
+    const valid = await Promise.all(assets.map(({ file, asset }) => matchesAsset(file, asset)));
     if (valid.every(Boolean)) return;
   }
   console.log(`• fetch-release: PCBs → ${release.tag_name}`);

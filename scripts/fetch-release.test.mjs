@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import sharp from 'sharp';
 import { buildZip } from './zip.mjs';
-import { boardPhotos } from '../src/pcb.mjs';
+import { HOLDER_FILE, HOLDER_PATH, boardPhotos } from '../src/pcb.mjs';
 import {
   PCB_PREFIX,
   hardwareArtifactsPresent,
@@ -142,15 +142,20 @@ test('injectFavicon leaves a page that already declares an icon alone', () => {
 });
 
 test('PCB and hardware versions are selected independently', () => {
+  const assets = [{ name: HOLDER_FILE }];
   const releases = [
-    { tag_name: 'physiclaw-pcb-v1.2' },
-    { tag_name: 'physiclaw-hardware-v2.0' },
+    { tag_name: 'physiclaw-pcb-v1.2', assets },
+    { tag_name: 'physiclaw-hardware-v2.0', assets },
     { tag_name: 'physiclaw-pcb-v1.10' },
-    { tag_name: 'physiclaw-pcb-v1.11', draft: true },
-    { tag_name: 'physiclaw-pcb-v2.0', prerelease: true },
+    { tag_name: 'physiclaw-pcb-v1.11', draft: true, assets },
+    { tag_name: 'physiclaw-pcb-v2.0', prerelease: true, assets },
+    { tag_name: 'physiclaw-pcb-v1.0', assets },
   ];
   assert.equal(pickLatestRelease(releases), releases[1]);
   assert.equal(pickLatestRelease(releases, { prefix: PCB_PREFIX }), releases[2]);
+  const options = { prefix: PCB_PREFIX, assetName: HOLDER_FILE };
+  assert.equal(pickLatestRelease(releases, options), releases[0]);
+  assert.equal(pickLatestRelease([releases[2]], options), null);
 });
 
 test('board galleries put available sides first, then sort other photos alphabetically', () => {
@@ -337,6 +342,7 @@ async function pcbFixture(t) {
     await writeFile(join(dir, board + '.zip'), buildZip(entries));
   }
   for (const board of boards) await writeBoard(board);
+  await writeFile(join(dir, HOLDER_FILE), 'shared rail');
   const serve = (tag) => servePcbBundles(dir, { publicDir: out, cache: join(dir, 'cache'), tag });
   const read = (name) => readFile(join(out, name), 'utf8');
   return { boards, dir, out, serve, read, kit, writeBoard };
@@ -347,6 +353,7 @@ test('PCB bundles serve localized viewers and only the four JLC files in each ki
   const { boards, dir, out, serve, read, kit } = await pcbFixture(t);
   await serve('physiclaw-pcb-v1.10');
   assert.equal((await read('hardware/pcb/.release-version')).trim(), 'physiclaw-pcb-v1.10');
+  assert.equal(await read('hardware/pcb/holder/mc_pcb_holder_x2.step'), 'shared rail');
   await assert.rejects(access(join(out, 'pcb')), { code: 'ENOENT' });
   for (const board of boards) {
     const slug = board.toLowerCase();
@@ -366,12 +373,13 @@ test('PCB bundles serve localized viewers and only the four JLC files in each ki
 });
 
 test('PCB cache requires both boards, both languages and the selected version', async (t) => {
-  const { out, serve, read } = await pcbFixture(t);
+  const { dir, out, serve, read } = await pcbFixture(t);
   assert.equal(pcbArtifactsPresent(out), false);
   await serve('physiclaw-pcb-v1.10');
   assert.equal(pcbArtifactsPresent(out), true);
   assert.equal(pcbArtifactsPresent(out, { tag_name: 'physiclaw-pcb-v1.9' }), false);
   for (const path of [
+    HOLDER_PATH,
     'zh/hardware/pcb/pcw-mc-r5/routing/index.html',
     'hardware/pcb/pcw-mc-01/PCW-MC-01.zip',
     'hardware/pcb/pcw-mc-r5/PHYSICLAW-PCW-MC-R5-BOM.csv',
@@ -381,8 +389,13 @@ test('PCB cache requires both boards, both languages and the selected version', 
     assert.equal(pcbArtifactsPresent(out), false, path);
     await writeFile(file, 'restored');
   }
+
+  // Switching to local ZIPs must clear the previous release's STEP.
+  await rm(join(dir, HOLDER_FILE));
   await serve();
   assert.equal((await read('hardware/pcb/.release-version')).trim(), 'main');
+  assert.equal(pcbArtifactsPresent(out), true);
+  await assert.rejects(read(HOLDER_PATH), { code: 'ENOENT' });
   await rm(join(out, 'hardware/pcb/pcw-mc-01/PCW-MC-01-JLC.zip'));
   assert.equal(pcbArtifactsPresent(out), false);
 });
