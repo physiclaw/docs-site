@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import { inflateRawSync } from 'node:zlib';
 import { buildZip } from './zip.mjs';
 
+test('buildZip records local packing time in both ZIP headers', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 11, 30, 14, 37, 7) });
+  const zip = buildZip([{ name: 'board.csv', data: Buffer.from('parts') }]);
+  const central = zip.readUInt32LE(zip.length - 22 + 16);
+  for (const offset of [10, central + 12]) {
+    const time = zip.readUInt16LE(offset);
+    const date = zip.readUInt16LE(offset + 2);
+    assert.deepEqual([1980 + (date >> 9), (date >> 5) & 15, date & 31], [2026, 12, 30]);
+    assert.deepEqual([time >> 11, (time >> 5) & 63, (time & 31) * 2], [14, 37, 6]);
+  }
+});
+
 test('buildZip deflates compressible data and round-trips', () => {
   const data = Buffer.from('solid model — '.repeat(500), 'utf8');
   const zip = buildZip([{ name: 'physiclaw_assembly_3d.step', data }]);

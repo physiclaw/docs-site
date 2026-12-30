@@ -13,6 +13,10 @@ import { deflateRawSync, crc32 } from 'node:zlib';
  * @returns {Buffer}
  */
 export function buildZip(entries) {
+  // ZIP stores local time in two-second increments, with years counted from 1980.
+  const now = new Date();
+  const time = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const date = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
   const parts = [];
   const central = [];
   let offset = 0;
@@ -31,7 +35,8 @@ export function buildZip(entries) {
     local.writeUInt16LE(20, 4); // version needed
     local.writeUInt16LE(0, 6); // flags
     local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(0, 10); // mod time + date
+    local.writeUInt16LE(time, 10);
+    local.writeUInt16LE(date, 12);
     local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(payload.length, 18);
     local.writeUInt32LE(data.length, 22);
@@ -42,15 +47,8 @@ export function buildZip(entries) {
     const cd = Buffer.alloc(46);
     cd.writeUInt32LE(0x02014b50, 0); // central directory header signature
     cd.writeUInt16LE(20, 4); // version made by
-    cd.writeUInt16LE(20, 6); // version needed
-    cd.writeUInt16LE(0, 8); // flags
-    cd.writeUInt16LE(method, 10);
-    cd.writeUInt32LE(0, 12); // mod time + date
-    cd.writeUInt32LE(crc, 16);
-    cd.writeUInt32LE(payload.length, 20);
-    cd.writeUInt32LE(data.length, 24);
-    cd.writeUInt16LE(nameBuf.length, 28);
-    cd.writeUInt16LE(0, 30); // extra length
+    // Both headers share all fields from version needed through extra field length.
+    local.copy(cd, 6, 4);
     cd.writeUInt16LE(0, 32); // comment length
     cd.writeUInt16LE(0, 34); // disk number start
     cd.writeUInt16LE(0, 36); // internal attrs

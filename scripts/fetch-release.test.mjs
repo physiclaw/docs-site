@@ -343,6 +343,7 @@ async function pcbFixture(t) {
 }
 
 test('PCB bundles serve localized viewers and only the four JLC files in each kit', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(2026, 0, 1) });
   const { boards, dir, out, serve, read, kit } = await pcbFixture(t);
   await serve('physiclaw-pcb-v1.10');
   assert.equal((await read('hardware/pcb/.release-version')).trim(), 'physiclaw-pcb-v1.10');
