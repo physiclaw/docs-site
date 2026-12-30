@@ -76,7 +76,7 @@ const photos = boardPhotos ?? Object.keys(thumbs).sort().map((path, i) => ({
       <div class="gallery-lightbox" data-lightbox role="dialog" aria-modal="true" aria-label={STRINGS.viewer}>
         <button type="button" class="lb-backdrop" data-lb-close aria-label={STRINGS.close} />
         <button type="button" class="lb-nav lb-prev" data-lb-prev aria-label={STRINGS.prev}>‹</button>
-        <img class="lb-img" data-lb-img alt="" />
+        <div class="lb-photo" data-lb-photo></div>
         <button type="button" class="lb-nav lb-next" data-lb-next aria-label={STRINGS.next}>›</button>
         <button type="button" class="lb-close" data-lb-close aria-label={STRINGS.close}>×</button>
         <span class="lb-counter" data-lb-counter />
@@ -86,23 +86,33 @@ const photos = boardPhotos ?? Object.keys(thumbs).sort().map((path, i) => ({
         const grid = document.querySelector<HTMLElement>('[data-gallery]');
         const box = document.querySelector<HTMLElement>('[data-lightbox]');
         if (grid && box) {
-          const view = box.querySelector<HTMLImageElement>('[data-lb-img]')!;
+          const frame = box.querySelector<HTMLElement>('[data-lb-photo]')!;
           const counter = box.querySelector<HTMLElement>('[data-lb-counter]')!;
           const links = [...grid.querySelectorAll<HTMLAnchorElement>('.gallery-item')];
-          const items = links.map((a) => ({ src: a.href, alt: a.querySelector('img')?.alt ?? '' }));
+          const full = new Image();
 
           let index = 0;
           let open = false;
           let opener: HTMLElement | null = null;
 
-          const render = () => {
-            view.src = items[index].src;
-            view.alt = items[index].alt;
-            counter.textContent = `${index + 1} / ${items.length}`;
-          };
-          const show = (i: number) => {
-            index = (i + items.length) % items.length;
-            render();
+          const show = async (i: number) => {
+            index = (i + links.length) % links.length;
+            const link = links[index];
+            const preview = link.querySelector('img')!.cloneNode() as HTMLImageElement;
+            preview.loading = 'eager';
+            frame.style.setProperty('--ratio', String(preview.width / preview.height));
+            frame.replaceChildren(preview);
+            counter.textContent = `${index + 1} / ${links.length}`;
+
+            full.alt = preview.alt;
+            full.src = link.href;
+            try {
+              await full.decode();
+            } catch {
+              return; // Keep the preview if loading fails or is interrupted.
+            }
+            // Switching photos or closing detaches this preview, making replacement a no-op.
+            preview.replaceWith(full);
           };
           const openAt = (i: number) => {
             show(i);
@@ -117,6 +127,8 @@ const photos = boardPhotos ?? Object.keys(thumbs).sort().map((path, i) => ({
           };
           const close = () => {
             box.classList.remove('is-open');
+            frame.replaceChildren();
+            full.removeAttribute('src');
             document.body.style.overflow = '';
             open = false;
             opener?.focus();
@@ -237,10 +249,12 @@ const photos = boardPhotos ?? Object.keys(thumbs).sort().map((path, i) => ({
     background: color-mix(in srgb, var(--sl-color-black) 90%, transparent);
     cursor: zoom-out;
   }
-  .lb-img {
+  .lb-photo > :global(img) {
     position: relative;
-    max-width: 92vw;
-    max-height: 88vh;
+    display: block;
+    width: min(92vw, 88vh * var(--ratio));
+    height: auto;
+    aspect-ratio: var(--ratio);
     object-fit: contain;
     border-radius: 9px;
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
