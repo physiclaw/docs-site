@@ -1,6 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { hash } from 'node:crypto';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import sharp from 'sharp';
+import { buildZip } from './zip.mjs';
+import { boardPhotos } from '../src/pcb.mjs';
 import {
+  PCB_PREFIX,
+  hardwareArtifactsPresent,
+  pcbArtifactsPresent,
+  servePcbBundles,
+  fetchGallery,
   parseHardwareVersion,
   compareVersions,
   pickLatestRelease,
@@ -127,4 +139,262 @@ test('injectFavicon leaves a page that already declares an icon alone', () => {
   assert.equal(injectFavicon(html), html);
   const shortcut = '<head><link rel="shortcut icon" href="/f.ico"></head>';
   assert.equal(injectFavicon(shortcut), shortcut);
+});
+
+test('PCB and hardware versions are selected independently', () => {
+  const releases = [
+    { tag_name: 'physiclaw-pcb-v1.2' },
+    { tag_name: 'physiclaw-hardware-v2.0' },
+    { tag_name: 'physiclaw-pcb-v1.10' },
+    { tag_name: 'physiclaw-pcb-v1.11', draft: true },
+    { tag_name: 'physiclaw-pcb-v2.0', prerelease: true },
+  ];
+  assert.equal(pickLatestRelease(releases), releases[1]);
+  assert.equal(pickLatestRelease(releases, { prefix: PCB_PREFIX }), releases[2]);
+});
+
+test('board galleries put available sides first, then sort other photos alphabetically', () => {
+  const paths = [
+    'pcw-mc-01/Zebra.jpg', 'pcw-mc-01/bottom.jpg', 'pcw-mc-r5/front.jpg',
+    'pcw-mc-01/angle.JPG', 'pcw-mc-r5/bottom.jpg', 'pcw-mc-01/top.jpg',
+  ].map((name) => '/src/assets/pcb-gallery/' + name);
+  const names = (board) => boardPhotos(paths, board).map((photo) => photo.name);
+  assert.deepEqual(names('pcw-mc-01'), ['top', 'bottom', 'angle', 'Zebra']);
+  assert.deepEqual(names('pcw-mc-r5'), ['bottom', 'front']);
+  assert.deepEqual(boardPhotos([], 'pcw-mc-r5'), []);
+});
+
+async function workspace(t) {
+  const root = await mkdtemp(join(tmpdir(), 'docs-release-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('hardware checks both locales, linked assets, downloads and optional drawings', async (t) => {
+  const root = await workspace(t);
+  async function put(path, data = 'content') {
+    const file = join(root, path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, data);
+  }
+  await put('.release-version', 'physiclaw-hardware-v0.2');
+  for (const name of [
+    'physiclaw_manual.pdf', 'physiclaw装配手册.pdf', 'physiclaw_custom_parts.zip', 'physiclaw_assembly_3d.zip',
+  ]) {
+    await put('downloads/' + name);
+  }
+  for (const lang of ['en', 'zh']) {
+    await put(`${lang}/hardware/manual/index.html`, '<img src="assets/part.svg">');
+    await put(`${lang}/hardware/manual/assets/part.svg`);
+    await put(`${lang}/hardware/sourcing-guide/index.html`);
+  }
+  assert.equal(hardwareArtifactsPresent(root), true);
+  assert.equal(hardwareArtifactsPresent(root, { tag_name: 'physiclaw-hardware-v0.3' }), false);
+  for (const path of [
+    'zh/hardware/manual/assets/part.svg', 'zh/hardware/sourcing-guide/index.html',
+    'downloads/physiclaw装配手册.pdf', 'downloads/physiclaw_assembly_3d.zip',
+  ]) {
+    await put(path, '');
+    assert.equal(hardwareArtifactsPresent(root), false, path);
+    await put(path);
+  }
+  await put('zh/hardware/sourcing-guide/index.html', '<a href="/downloads/physiclaw_extrusion_drawing_zh.pdf">');
+  assert.equal(hardwareArtifactsPresent(root), false);
+  await put('downloads/physiclaw_extrusion_drawing_zh.pdf');
+  assert.equal(hardwareArtifactsPresent(root), false);
+  await put('zh/hardware/extrusion-drawing/index.html');
+  assert.equal(hardwareArtifactsPresent(root), true);
+});
+
+const pixel = () => sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } });
+
+function mockGalleryReleases(t, uploads) {
+  const downloads = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.startsWith('https://releases.test/')) {
+      const kind = url.split('/').pop();
+      downloads.push(kind);
+      return new Response(uploads[kind].zip);
+    }
+    const [, kind] = url.match(/\/releases\/tags\/physiclaw-(hardware|pcb)-gallery$/);
+    const { status = 200, version = '1', size, digest } = uploads[kind];
+    if (status !== 200) return new Response(null, { status });
+    return Response.json({ assets: [{
+      name: `physiclaw_${kind}_gallery.zip`,
+      updated_at: version, size, digest,
+      browser_download_url: 'https://releases.test/' + kind,
+    }] });
+  });
+  return downloads;
+}
+
+async function galleryFixture(t) {
+  const root = await workspace(t);
+  const jpeg = await pixel().jpeg().toBuffer();
+  const webp = await pixel().webp().toBuffer();
+  const files = (names, data = jpeg) => buildZip(names.map((name) => ({ name, data })));
+  const hardware = files(['thumb/gallery_01.webp', 'full/gallery_01.webp'], webp);
+  const uploads = { hardware: { zip: hardware }, pcb: {} };
+  const downloads = mockGalleryReleases(t, uploads);
+  const read = (name) => readFile(join(root, 'src/assets', name));
+  const refresh = (kind) => fetchGallery(kind, { root });
+  return { root, jpeg, webp, files, uploads, downloads, read, refresh };
+}
+
+test('hardware and PCB galleries cache each upload independently', async (t) => {
+  const { root, jpeg, webp, files, uploads, downloads, read, refresh } = await galleryFixture(t);
+  const photos = [
+    'pcw-mc-01/top.jpg', 'pcw-mc-01/bottom.jpg', 'pcw-mc-01/extra.jpg', 'pcw-mc-01/USB.JPG',
+    'pcw-mc-r5/bottom.jpg', 'pcw-mc-r5/extra.jpg',
+  ];
+  const ignored = ['pcw-mc-01/.hidden.jpg', 'pcw-mc-01/nested/test.jpg', 'pcw-mc-01/other.png'];
+  uploads.pcb = { zip: files([...photos, ...ignored]) };
+  await refresh('hardware');
+  await refresh('pcb');
+  for (const name of photos) assert.deepEqual(await read(`pcb-gallery/${name}`), jpeg);
+  for (const name of ignored) await assert.rejects(read(`pcb-gallery/${name}`), { code: 'ENOENT' });
+  await refresh('pcb');
+  assert.deepEqual(downloads, ['hardware', 'pcb']);
+
+  // A marker or one half of a photo pair alone is not a usable cache.
+  await rm(join(root, 'src/assets/gallery/full/gallery_01.webp'));
+  await refresh('hardware');
+  assert.deepEqual(await read('gallery/full/gallery_01.webp'), webp);
+  await rm(join(root, 'src/assets/pcb-gallery/pcw-mc-01'), { recursive: true });
+  await rm(join(root, 'src/assets/pcb-gallery/pcw-mc-r5'), { recursive: true });
+  await refresh('pcb');
+  assert.deepEqual(await read('pcb-gallery/pcw-mc-01/top.jpg'), jpeg);
+  assert.deepEqual(downloads, ['hardware', 'pcb']);
+
+  uploads.pcb = { version: '2', zip: files(['pcw-mc-01/bottom.jpg']) };
+  await refresh('pcb');
+  await assert.rejects(read('pcb-gallery/pcw-mc-01/top.jpg'), { code: 'ENOENT' });
+  await assert.rejects(read('pcb-gallery/pcw-mc-01/extra.jpg'), { code: 'ENOENT' });
+  assert.deepEqual(await read('pcb-gallery/pcw-mc-01/bottom.jpg'), jpeg);
+  await refresh('hardware');
+  assert.deepEqual(downloads, ['hardware', 'pcb', 'pcb']);
+});
+
+test('only a missing gallery release clears its cached photos', async (t) => {
+  const { jpeg, webp, files, uploads, read, refresh } = await galleryFixture(t);
+  const refreshPcb = () => refresh('pcb');
+  uploads.pcb = { zip: files(['pcw-mc-01/bottom.jpg']) };
+  await refresh('hardware');
+  await refreshPcb();
+
+  uploads.pcb = { version: '2', zip: files(['outer/pcw-mc-01/top.jpg']) };
+  await assert.rejects(refreshPcb, /no matching images/);
+  uploads.pcb.zip = files(['pcw-mc-01/top.jpg'], webp);
+  await assert.rejects(refreshPcb, /expected a JPEG/);
+  uploads.pcb.status = 503;
+  await assert.rejects(refreshPcb, /GitHub API 503/);
+  assert.deepEqual(await read('pcb-gallery/pcw-mc-01/bottom.jpg'), jpeg);
+
+  uploads.pcb.status = 404;
+  await refreshPcb();
+  await assert.rejects(read('pcb-gallery/pcw-mc-01/bottom.jpg'), { code: 'ENOENT' });
+  assert.deepEqual(await read('gallery/full/gallery_01.webp'), webp);
+});
+
+test('bad downloads never replace a verified gallery archive', async (t) => {
+  const root = await workspace(t);
+  const jpeg = await pixel().jpeg().toBuffer();
+  const zip = buildZip([{ name: 'pcw-mc-01/top.jpg', data: jpeg }]);
+  const name = 'physiclaw_pcb_gallery.zip';
+  const file = join(root, '.release-cache/gallery', name);
+  const pcb = { zip, size: zip.length, digest: 'sha256:' + hash('sha256', zip) };
+  mockGalleryReleases(t, { pcb });
+  await fetchGallery('pcb', { root });
+  for (const invalid of [Buffer.from('truncated'), Buffer.alloc(zip.length)]) {
+    pcb.zip = invalid;
+    await assert.rejects(fetchGallery('pcb', { root, force: true }), /size or checksum mismatch/i);
+    assert.deepEqual(await readFile(file), zip);
+  }
+  await writeFile(file, 'corrupt');
+  await rm(join(root, 'src/assets/pcb-gallery/pcw-mc-01/top.jpg'));
+  pcb.zip = zip;
+  await fetchGallery('pcb', { root });
+  assert.deepEqual(await readFile(file), zip);
+});
+
+async function pcbFixture(t) {
+  const dir = await workspace(t);
+  const out = join(dir, 'public');
+  const boards = ['PCW-MC-01', 'PCW-MC-R5'];
+  const kit = (board) => ['Gerbers.zip', 'BOM.csv', 'CPL-mm.csv', 'panel.jpg'].map((suffix) => ({
+    name: `PHYSICLAW-${board}-${suffix}`, data: Buffer.from(board + suffix),
+  }));
+  async function writeBoard(board, overrides = {}) {
+    const files = {
+      ...Object.fromEntries(kit(board).map(({ name, data }) => [`jlc/${name}`, data])),
+      'design/schematic.html': '<a href="pcb-routing.en.html#J1">J1</a>',
+      'design/schematic.pdf': 'schematic',
+      'design/pcb-routing.en.html': board + ' EN',
+      'design/pcb-routing.zh.html': board + ' ZH',
+      ...overrides,
+    };
+    const entries = Object.entries(files).map(([name, data]) => ({ name, data: Buffer.from(data) }));
+    await writeFile(join(dir, board + '.zip'), buildZip(entries));
+  }
+  for (const board of boards) await writeBoard(board);
+  const serve = (tag) => servePcbBundles(dir, { publicDir: out, cache: join(dir, 'cache'), tag });
+  const read = (name) => readFile(join(out, name), 'utf8');
+  return { boards, dir, out, serve, read, kit, writeBoard };
+}
+
+test('PCB bundles serve localized viewers and only the four JLC files in each kit', async (t) => {
+  const { boards, dir, out, serve, read, kit } = await pcbFixture(t);
+  await serve('physiclaw-pcb-v1.10');
+  assert.equal((await read('hardware/pcb/.release-version')).trim(), 'physiclaw-pcb-v1.10');
+  await assert.rejects(access(join(out, 'pcb')), { code: 'ENOENT' });
+  for (const board of boards) {
+    const slug = board.toLowerCase();
+    const base = join(out, 'hardware/pcb', slug);
+    await assert.rejects(readFile(join(base, 'top.jpg')), { code: 'ENOENT' });
+    const files = kit(board);
+    assert.deepEqual(await readFile(join(base, board + '-JLC.zip')), buildZip(files));
+    for (const { name, data } of files) assert.deepEqual(await readFile(join(base, name)), data);
+    const original = await readFile(join(dir, board + '.zip'));
+    assert.deepEqual(await readFile(join(base, board + '.zip')), original);
+    for (const locale of ['en', 'zh']) {
+      const page = `${locale}/hardware/pcb/${slug}`;
+      assert.equal(await read(`${page}/routing/index.html`), board + ' ' + locale.toUpperCase());
+      assert.match(await read(`${page}/schematic/index.html`), /href="\.\.\/routing\/#J1"/);
+    }
+  }
+});
+
+test('PCB cache requires both boards, both languages and the selected version', async (t) => {
+  const { out, serve, read } = await pcbFixture(t);
+  assert.equal(pcbArtifactsPresent(out), false);
+  await serve('physiclaw-pcb-v1.10');
+  assert.equal(pcbArtifactsPresent(out), true);
+  assert.equal(pcbArtifactsPresent(out, { tag_name: 'physiclaw-pcb-v1.9' }), false);
+  for (const path of [
+    'zh/hardware/pcb/pcw-mc-r5/routing/index.html',
+    'hardware/pcb/pcw-mc-01/PCW-MC-01.zip',
+    'hardware/pcb/pcw-mc-r5/PHYSICLAW-PCW-MC-R5-BOM.csv',
+  ]) {
+    const file = join(out, path);
+    await writeFile(file, '');
+    assert.equal(pcbArtifactsPresent(out), false, path);
+    await writeFile(file, 'restored');
+  }
+  await serve();
+  assert.equal((await read('hardware/pcb/.release-version')).trim(), 'main');
+  await rm(join(out, 'hardware/pcb/pcw-mc-01/PCW-MC-01-JLC.zip'));
+  assert.equal(pcbArtifactsPresent(out), false);
+});
+
+test('PCB extraction rejects empty files and bundles for the wrong board', async (t) => {
+  const { dir, serve, writeBoard } = await pcbFixture(t);
+  await writeBoard('PCW-MC-01', { 'design/schematic.html': '' });
+  await assert.rejects(serve, /Missing or empty HTML/);
+  for (const suffix of ['BOM.csv', 'panel.jpg']) {
+    const name = `PHYSICLAW-PCW-MC-01-${suffix}`;
+    await writeBoard('PCW-MC-01', { [`jlc/${name}`]: '' });
+    await assert.rejects(serve, { message: `Empty JLC file: ${name}` });
+  }
+  await writeFile(join(dir, 'PCW-MC-01.zip'), await readFile(join(dir, 'PCW-MC-R5.zip')));
+  await assert.rejects(serve, /PHYSICLAW-PCW-MC-01-Gerbers.zip/);
 });

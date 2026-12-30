@@ -1,26 +1,23 @@
 ---
-// Build-photo gallery body, shared by the en + zh pages (see src/pages/*/hardware-gallery).
+// Shared by the hardware gallery and the individual control board galleries.
 //
-// Photos are pre-optimized ONCE and committed under src/assets/gallery/{thumb,full}/ by
-// scripts/optimize-gallery.mjs — the build does no image processing and no download, it
-// just serves them. A small webp thumbnail per photo plus a larger webp for the lightbox,
-// so big originals never block the grid. The row-major grid keeps each photo's natural
-// aspect ratio (no cropping). The lightbox is a
-// small progressive enhancement (script below): it adds ONE history entry for the
-// whole viewing session — prev/next (buttons, arrow keys, or swipe) swap in place,
-// and Back / Esc / tapping outside close it (the × button is hidden on phones) — so
-// browsing photos never traps the browser's Back button. Without JS, thumbnails just
-// link to the full image.
+// scripts/optimize-gallery.mjs creates thumbnail and full-size WebP pairs locally.
+// The build fetches the gallery ZIP into src/assets/gallery/{thumb,full}/.
+// The grid preserves each photo's aspect ratio. With JavaScript, the lightbox
+// uses one history entry for the whole viewing session, so Back closes it.
+// Without JavaScript, thumbnails link directly to the full-size images.
 import type { ImageMetadata } from 'astro';
 
 interface Props {
   lang?: 'en' | 'zh';
+  photos?: { thumb: Pick<ImageMetadata, 'src' | 'width' | 'height'>; fullSrc: string; alt: string }[];
 }
-const { lang = 'en' } = Astro.props;
+const { lang = 'en', photos: boardPhotos } = Astro.props;
 
 const STRINGS = {
   en: {
     intro: 'Real build photos of an assembled PhysiClaw rig.',
+    viewer: 'Photo viewer',
     empty: 'Gallery photos are being prepared — check back soon.',
     alt: (n: number) => `Assembled PhysiClaw rig — photo ${n}`,
     enlarge: (n: number) => `View photo ${n} full size`,
@@ -30,6 +27,7 @@ const STRINGS = {
   },
   zh: {
     intro: '组装完成的 PhysiClaw 硬件实物照片。',
+    viewer: '照片查看器',
     empty: '相册照片正在准备中，敬请期待。',
     alt: (n: number) => `已组装的 PhysiClaw — 照片 ${n}`,
     enlarge: (n: number) => `查看第 ${n} 张大图`,
@@ -39,25 +37,13 @@ const STRINGS = {
   },
 }[lang];
 
-// The thumbnail + full-size webp are pre-baked and committed (scripts/optimize-gallery.mjs),
-// paired by sorted filename. We reference them via `.src`, so Astro emits them as-is —
-// NO build-time image processing and NO release download. ImageMetadata gives width/height
-// for the thumbnails (prevents layout shift).
-const thumbMods = import.meta.glob<{ default: ImageMetadata }>('../assets/gallery/thumb/*.webp', {
-  eager: true,
-});
-const fullMods = import.meta.glob<{ default: ImageMetadata }>('../assets/gallery/full/*.webp', {
-  eager: true,
-});
-const thumbs = Object.keys(thumbMods).sort().map((k) => thumbMods[k].default);
-const fulls = Object.keys(fullMods).sort().map((k) => fullMods[k].default);
-
-const photos = thumbs.map((thumb, i) => ({
-  n: i + 1,
-  thumbSrc: thumb.src,
-  thumbW: thumb.width,
-  thumbH: thumb.height,
-  fullSrc: (fulls[i] ?? thumb).src,
+// Hardware thumbnails and originals have matching filenames.
+const thumbs = import.meta.glob<ImageMetadata>('../assets/gallery/thumb/*.webp', { eager: true, import: 'default' });
+const fulls = import.meta.glob<ImageMetadata>('../assets/gallery/full/*.webp', { eager: true, import: 'default' });
+const photos = boardPhotos ?? Object.keys(thumbs).sort().map((path, i) => ({
+  thumb: thumbs[path],
+  fullSrc: (fulls[path.replace('/thumb/', '/full/')] ?? thumbs[path]).src,
+  alt: STRINGS.alt(i + 1),
 }));
 ---
 
@@ -66,18 +52,18 @@ const photos = thumbs.map((thumb, i) => ({
     <p class="gallery-empty">{STRINGS.empty}</p>
   ) : (
     <Fragment>
-      <p class="gallery-intro">{STRINGS.intro}</p>
+      {!boardPhotos && <p class="gallery-intro">{STRINGS.intro}</p>}
 
       {/* Thumbnails link to the full image (no-JS fallback); the script below
           intercepts the click and opens the in-page lightbox instead. */}
       <div class="gallery-grid" data-gallery>
-        {photos.map((p) => (
-          <a class="gallery-item" href={p.fullSrc} aria-label={STRINGS.enlarge(p.n)}>
+        {photos.map((p, i) => (
+          <a class="gallery-item" href={p.fullSrc} aria-label={STRINGS.enlarge(i + 1)}>
             <img
-              src={p.thumbSrc}
-              width={p.thumbW}
-              height={p.thumbH}
-              alt={STRINGS.alt(p.n)}
+              src={p.thumb.src}
+              width={p.thumb.width}
+              height={p.thumb.height}
+              alt={p.alt}
               loading="lazy"
               decoding="async"
             />
@@ -87,7 +73,7 @@ const photos = thumbs.map((thumb, i) => ({
 
       {/* Single reusable lightbox, driven by the script (no URL hash, so browsing
           photos never pollutes browser history). */}
-      <div class="gallery-lightbox" data-lightbox role="dialog" aria-modal="true" aria-label="Photo viewer">
+      <div class="gallery-lightbox" data-lightbox role="dialog" aria-modal="true" aria-label={STRINGS.viewer}>
         <button type="button" class="lb-backdrop" data-lb-close aria-label={STRINGS.close} />
         <button type="button" class="lb-nav lb-prev" data-lb-prev aria-label={STRINGS.prev}>‹</button>
         <img class="lb-img" data-lb-img alt="" />

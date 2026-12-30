@@ -1,67 +1,24 @@
 #!/usr/bin/env node
-// Fetches the latest PhysiClaw hardware GitHub release at build time and lays its
-// artifacts into public/ so they deploy as plain static files. The release lives
-// in physiclaw/PhysiClaw, NOT in this repo's source — so it must be pulled fresh
-// on every build (locally and in CI).
-//
-// What it serves (stable URLs the PhysiClaw docs can link to — same locale-prefixed
-// /<locale>/hardware/<slug>/ pattern as the rest of the site):
-//
-//   /en/hardware/manual/         build manual, English  (HTML + assets/*.svg)
-//   /zh/hardware/manual/         build manual, 中文
-//   /en/hardware/sourcing-guide/   sourcing guide, English
-//   /zh/hardware/sourcing-guide/   sourcing guide, 中文
-//   /en/hardware/extrusion-drawing/  extrusion tech drawing (cut & drill), English (one A4 sheet)
-//   /zh/hardware/extrusion-drawing/  extrusion tech drawing (cut & drill), 中文
-//   /downloads/physiclaw_manual.pdf         English manual PDF download
-//   /downloads/physiclaw装配手册.pdf         中文 manual PDF download
-//   /downloads/physiclaw_extrusion_drawing_en.pdf   extrusion tech drawing PDF, English
-//   /downloads/physiclaw_extrusion_drawing_zh.pdf   extrusion tech drawing PDF, 中文
-//   /downloads/physiclaw_custom_parts.zip   the 9 custom STEP parts
-//   /downloads/physiclaw_assembly_3d.zip    assembled 3D model (.step), repackaged from the camera-frame asset
-//   src/assets/gallery/{thumb,full}/         pre-optimized build photos, shown at /{en,zh}/hardware-gallery
-//
-// `sourcing-guide` (not `sourcing`) avoids colliding with the existing Starlight
-// `hardware/sourcing` map page's generated route.
-//
-// The sourcing guide links its downloads (the custom-parts zip, the extrusion
-// drawing PDFs) at GitHub release URLs; we rewrite those to the site-relative
-// /downloads/... paths so they always point at the copies we actually serve
-// (see rewriteDownloadLinks).
-//
-// The extrusion tech drawing rides inside the sourcing-guide zip under drawing/
-// (hardware releases since the drawing was added); older releases simply have
-// no drawing pages.
-//
-// The release HTML also ships without a favicon <link>, so the manual and sourcing
-// pages get the site's icons injected into <head> at lay-down (see injectFavicon).
-//
-// Release selection (robust, overridable):
-//   - default: list releases, keep tags matching `physiclaw-hardware-v<semver>`,
-//     pick the highest version (newest hardware release wins).
-//   - PHYSICLAW_RELEASE_TAG=physiclaw-hardware-v0.2  pins an exact tag.
-//   - GITHUB_TOKEN / GH_TOKEN, when set, authenticates the API calls (higher rate
-//     limit — useful on shared CI IPs).
-//   - SKIP_FETCH_RELEASE=1 skips entirely (content-only iteration).
-//   - FETCH_RELEASE_FORCE=1 ignores the cache and re-downloads.
-//
-// Downloads are cached under .release-cache/<tag>/ so repeat dev runs are instant;
-// if the API is unreachable but a cached copy exists, we fall back to it instead
-// of failing the build.
+// Fetch the release files used by the documentation. See README.md for URLs and overrides.
+// Hardware and PCB bundles have independent version tags. Each gallery uses a fixed
+// tag and a replaceable ZIP. Dev and production share the same output checks.
 
 import { spawnSync } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { hash } from 'node:crypto';
+import { createWriteStream, existsSync, lstatSync, readFileSync } from 'node:fs';
 import {
-  readdir, readFile, writeFile, mkdir, copyFile, rm, access,
+  readdir, readFile, writeFile, mkdir, copyFile, rm, rename,
 } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildZip } from './zip.mjs';
+import { BOARDS, PCB_PATH, boardFiles } from '../src/pcb.mjs';
 
 export const REPO = process.env.PHYSICLAW_REPO || 'physiclaw/PhysiClaw';
 export const TAG_PREFIX = 'physiclaw-hardware-v';
+export const PCB_PREFIX = 'physiclaw-pcb-v';
 
 // Release asset filenames, and where each lands. `customPartsUrl` is the
 // site-relative path the sourcing guide's download link is rewritten to.
@@ -106,14 +63,15 @@ export const SERVED_DOWNLOADS = new Map(
 // ── Pure helpers (unit-tested) ──────────────────────────────────────────────
 
 /**
- * Parse a hardware release tag into a numeric version, or null if it doesn't
- * match the `physiclaw-hardware-v<n>.<n>…` convention.
+ * Parse a versioned release tag, defaulting to the hardware series.
+ * Return null for other release series or malformed versions.
  * @param {string} tag
+ * @param {string} [prefix]
  * @returns {number[] | null}
  */
-export function parseHardwareVersion(tag) {
-  if (typeof tag !== 'string' || !tag.startsWith(TAG_PREFIX)) return null;
-  const rest = tag.slice(TAG_PREFIX.length);
+export function parseHardwareVersion(tag, prefix = TAG_PREFIX) {
+  if (typeof tag !== 'string' || !tag.startsWith(prefix)) return null;
+  const rest = tag.slice(prefix.length);
   if (!/^\d+(\.\d+)*$/.test(rest)) return null;
   return rest.split('.').map(Number);
 }
@@ -134,18 +92,18 @@ export function compareVersions(a, b) {
 }
 
 /**
- * Pick the newest hardware release from a GitHub releases list.
+ * Pick the highest published version in one release series.
  * @param {Array<{tag_name: string, draft?: boolean, prerelease?: boolean, assets?: any[]}>} releases
  * @param {{ prefix?: string, allowPrerelease?: boolean }} [opts]
  * @returns {object | null}
  */
-export function pickLatestRelease(releases, { allowPrerelease = false } = {}) {
+export function pickLatestRelease(releases, { prefix = TAG_PREFIX, allowPrerelease = false } = {}) {
   let best = null;
   let bestVer = null;
   for (const rel of releases || []) {
     if (rel.draft) continue;
     if (rel.prerelease && !allowPrerelease) continue;
-    const ver = parseHardwareVersion(rel.tag_name);
+    const ver = parseHardwareVersion(rel.tag_name, prefix);
     if (!ver) continue;
     if (!bestVer || compareVersions(ver, bestVer) > 0) {
       best = rel;
@@ -213,17 +171,23 @@ function authHeaders() {
 }
 
 async function listReleases() {
-  const url = `https://api.github.com/repos/${REPO}/releases?per_page=100`;
-  const res = await fetch(url, { headers: authHeaders() });
-  if (!res.ok) {
-    throw new Error(`GitHub API ${res.status} ${res.statusText} for ${url}`);
+  // A PCB version can stay current across many hardware and software releases.
+  const releases = [];
+  for (let page = 1; ; page++) {
+    const url = `https://api.github.com/repos/${REPO}/releases?per_page=100&page=${page}`;
+    const res = await fetch(url, { headers: authHeaders() });
+    if (!res.ok) {
+      throw new Error(`GitHub API ${res.status} ${res.statusText} for ${url}`);
+    }
+    releases.push(...await res.json());
+    if (!res.headers.get('link')?.includes('rel="next"')) return releases;
   }
-  return res.json();
 }
 
-async function getReleaseByTag(tag) {
+async function getReleaseByTag(tag, { optional = false } = {}) {
   const url = `https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`;
   const res = await fetch(url, { headers: authHeaders() });
+  if (optional && res.status === 404) return null;
   if (!res.ok) {
     throw new Error(`GitHub API ${res.status} ${res.statusText} for ${url}`);
   }
@@ -247,13 +211,38 @@ function presentAssets(release) {
   });
 }
 
-async function exists(p) {
+function fileSize(path) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return info?.isFile() ? info.size : 0;
+}
+
+const hasFile = (path) => fileSize(path) > 0;
+
+function readVersion(path) {
+  return hasFile(path) ? readFileSync(path, 'utf8').trim() : '';
+}
+
+async function matchesAsset(file, asset) {
+  const size = fileSize(file);
+  if (!size || (asset.size != null && size !== asset.size)) return false;
+  return !asset.digest || asset.digest === 'sha256:' + hash('sha256', await readFile(file));
+}
+
+async function cachedAsset(asset, dir, force) {
+  const file = join(dir, asset.name);
+  if (!force && await matchesAsset(file, asset)) return file;
+
+  // A failed or interrupted download must leave the previous cache intact.
+  console.log(`  ↓ ${asset.name}`);
+  const temp = file + '.part-' + process.pid;
   try {
-    await access(p);
-    return true;
-  } catch {
-    return false;
+    await download(asset.browser_download_url, temp);
+    if (!(await matchesAsset(temp, asset))) throw new Error(`Size or checksum mismatch for ${asset.name}`);
+    await rename(temp, file);
+  } finally {
+    await rm(temp, { force: true });
   }
+  return file;
 }
 
 async function download(url, dest, attempts = 3) {
@@ -278,7 +267,9 @@ async function download(url, dest, attempts = 3) {
   throw new Error(`download failed after ${attempts} attempts for ${url}: ${lastErr.message}`);
 }
 
-function unzip(zip, dest) {
+async function extractFresh(zip, dest) {
+  await rm(dest, { recursive: true, force: true });
+  await mkdir(dest, { recursive: true });
   const r = spawnSync('unzip', ['-o', '-q', zip, '-d', dest], { stdio: 'inherit' });
   if (r.error && r.error.code === 'ENOENT') {
     throw new Error('`unzip` not found on PATH — install it (e.g. apt-get install unzip).');
@@ -306,8 +297,7 @@ async function walk(dir) {
 async function repackageZip(srcZip, destZip, workDir) {
   const stem = basename(destZip, '.zip');
   const tmp = join(workDir, stem);
-  await rm(tmp, { recursive: true, force: true });
-  unzip(srcZip, tmp);
+  await extractFresh(srcZip, tmp);
 
   const inner = await walk(tmp);
   if (inner.length !== 1) {
@@ -340,11 +330,14 @@ async function copyInto(src, dest) {
   await copyFile(src, dest);
 }
 
-/** Lay down a fetched HTML page: apply `transform`, inject the favicon links. */
-async function writeHtmlInto(src, dest, transform = (h) => h) {
+/** Transform shared pages such as the schematic once for all destinations. */
+async function writeHtmlInto(src, targets, transform = (h) => h) {
+  if (!hasFile(src)) throw new Error(`Missing or empty HTML file: ${src}`);
   const html = injectFavicon(transform(await readFile(src, 'utf8')));
-  await mkdir(dirname(dest), { recursive: true });
-  await writeFile(dest, html);
+  for (const dest of Array.isArray(targets) ? targets : [targets]) {
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, html);
+  }
 }
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -358,26 +351,49 @@ const MARKER = join(PUBLIC, '.release-version');
 const MANUAL_SLUG = 'manual';
 const SOURCING_SLUG = 'sourcing-guide';
 const DRAWING_SLUG = 'extrusion-drawing';
-const pageDir = (locale, slug) => join(PUBLIC, locale, 'hardware', slug);
-// Probe file used to tell whether output is already present (cache/skip logic).
-const MANUAL_PROBE = join(pageDir('en', MANUAL_SLUG), 'index.html');
+const pageDir = (locale, slug, root = PUBLIC) => join(root, locale, 'hardware', slug);
+const MANUAL_PDF = { en: 'physiclaw_manual.pdf', zh: 'physiclaw装配手册.pdf' };
 
 // Output dirs this script owns and regenerates. Wiped before each lay-down so
 // stale files from an older release never linger.
-const OWNED = [
+const HARDWARE_DIRS = [
   ...LOCALES.flatMap((l) => [pageDir(l, MANUAL_SLUG), pageDir(l, SOURCING_SLUG), pageDir(l, DRAWING_SLUG)]),
   join(PUBLIC, 'downloads'),
 ];
 
-// The build-photo gallery is a SEPARATE, fixed-tag release (physiclaw-hardware-gallery),
-// updated in place. Its zip holds images ALREADY optimized once by scripts/optimize-gallery.mjs
-// (thumb/ + full/ webp), so the build just downloads (~small) and unzips into src/assets/gallery/
-// — NO image processing. Cache is keyed on the asset's upload time.
-const GALLERY_TAG = 'physiclaw-hardware-gallery';
-const ASSET_GALLERY = 'physiclaw_hardware_gallery.zip';
-const GALLERY_DIR = join(ROOT, 'src', 'assets', 'gallery');
-const GALLERY_MARKER = join(GALLERY_DIR, '.gallery-version');
-const IMAGE_RE = /\.(png|jpe?g|webp|avif|gif)$/i;
+// ── Hardware ───────────────────────────────────────────────────────────────
+
+function hardwareFilesPresent(publicDir, release) {
+  const downloads = join(publicDir, 'downloads');
+  for (const { download, repackage, optional } of ASSETS) {
+    const name = download || repackage;
+    if (name && !optional && !hasFile(join(downloads, name))) return false;
+  }
+
+  return LOCALES.every((lang) => {
+    const manual = pageDir(lang, MANUAL_SLUG, publicDir);
+    const html = join(manual, 'index.html');
+    const guide = join(pageDir(lang, SOURCING_SLUG, publicDir), 'index.html');
+    if (![html, guide, join(downloads, MANUAL_PDF[lang])].every(hasFile)) return false;
+    const refs = readFileSync(html, 'utf8').matchAll(/\b(?:src|href)\s*=\s*["']assets\/([^/"'?#]+)/gi);
+    const assets = Array.from(refs, ([, name]) => join(manual, 'assets', name));
+    if (!assets.length || !assets.every(hasFile)) return false;
+
+    // Older sourcing guides predate the extrusion drawings.
+    const name = `${DRAWING_STEM}_${lang}.pdf`;
+    const drawing = join(pageDir(lang, DRAWING_SLUG, publicDir), 'index.html');
+    const pdf = join(downloads, name);
+    const expected = existsSync(drawing) || existsSync(pdf)
+      || release?.assets?.some((asset) => asset.name === name)
+      || readFileSync(guide, 'utf8').includes(name);
+    return !expected || (hasFile(drawing) && hasFile(pdf));
+  });
+}
+
+export function hardwareArtifactsPresent(publicDir = PUBLIC, release) {
+  const tag = readVersion(join(publicDir, '.release-version'));
+  return !!tag && (!release || tag === release.tag_name) && hardwareFilesPresent(publicDir, release);
+}
 
 async function layDownManual(extractDir) {
   const files = await walk(extractDir);
@@ -392,10 +408,7 @@ async function layDownManual(extractDir) {
     for (const a of assets) {
       await copyInto(a, join(out, 'assets', basename(a)));
     }
-    // PDFs are downloads, so they live under /downloads/ alongside the parts zip.
-    // Keep each release filename verbatim (English `physiclaw_manual.pdf`, 中文
-    // `physiclaw装配手册.pdf`) so the browser saves it under that name.
-    await copyInto(pdf[locale], join(PUBLIC, 'downloads', basename(pdf[locale])));
+    await copyInto(pdf[locale], join(PUBLIC, 'downloads', MANUAL_PDF[locale]));
   }
 }
 
@@ -442,85 +455,9 @@ async function layDownDrawing(files) {
   }
 }
 
-/**
- * Fetch the pre-optimized build-photo gallery (its own fixed-tag release) and unzip
- * it into src/assets/gallery/ (preserving its thumb/ + full/ layout). The tag is
- * stable but its zip is replaced in place, so the cache is keyed on the asset's
- * upload time. Throws before touching the output dir on the offline path, so a
- * previously fetched gallery survives.
- */
-async function fetchGallery(force) {
-  const release = await getReleaseByTag(GALLERY_TAG);
-  const asset = pickAsset(release, ASSET_GALLERY);
-  const version = String(asset.updated_at || asset.id);
-
-  const current = (await exists(GALLERY_MARKER)) ? (await readFile(GALLERY_MARKER, 'utf8')).trim() : null;
-  const haveImages =
-    (await exists(GALLERY_DIR)) && (await walk(GALLERY_DIR)).some((f) => IMAGE_RE.test(f));
-  if (!force && current === version && haveImages) {
-    console.log('✓ fetch-release: gallery up to date — skipping.');
-    return;
-  }
-
-  console.log(`• fetch-release: gallery → ${GALLERY_TAG}`);
-  const cacheDir = join(CACHE, 'gallery');
-  const zip = join(cacheDir, ASSET_GALLERY);
-  if (force || current !== version || !(await exists(zip))) {
-    console.log(`  ↓ ${ASSET_GALLERY}`);
-    await download(asset.browser_download_url, zip);
-  }
-  await rm(GALLERY_DIR, { recursive: true, force: true });
-  await mkdir(GALLERY_DIR, { recursive: true });
-  unzip(zip, GALLERY_DIR);
-
-  const count = (await walk(GALLERY_DIR)).filter((f) => IMAGE_RE.test(f)).length;
-  if (count === 0) throw new Error(`no images found in ${ASSET_GALLERY}`);
-  await writeFile(GALLERY_MARKER, version + '\n');
-  console.log(`✓ fetch-release: served ${count} gallery image(s) → src/assets/gallery/`);
-}
-
-async function main() {
-  if (process.env.SKIP_FETCH_RELEASE) {
-    console.log('• fetch-release: SKIP_FETCH_RELEASE set — skipping.');
-    return;
-  }
-
-  const pinned = process.env.PHYSICLAW_RELEASE_TAG;
-  const force = !!process.env.FETCH_RELEASE_FORCE;
-
-  // Build-photo gallery (separate fixed-tag release of pre-optimized images).
-  // Non-fatal: a gallery hiccup shouldn't fail the whole docs build.
-  try {
-    await fetchGallery(force);
-  } catch (err) {
-    console.warn(`⚠ fetch-release: gallery skipped — ${err.message}`);
-  }
-
-  // What we've already served — read once, used by both the cache-skip and the
-  // offline-fallback paths below.
-  const cachedTag = (await exists(MARKER)) ? (await readFile(MARKER, 'utf8')).trim() : null;
-  const haveOutput = await exists(MANUAL_PROBE);
-
-  // Resolve which release to use. Fall back to the cached copy if the API is down.
-  let release;
-  let tag;
-  try {
-    release = pinned ? await getReleaseByTag(pinned) : pickLatestRelease(await listReleases());
-    if (!release) {
-      throw new Error(`no release matching "${TAG_PREFIX}*" found in ${REPO}`);
-    }
-    tag = release.tag_name;
-  } catch (err) {
-    if (cachedTag && !force && haveOutput) {
-      console.warn(`⚠ fetch-release: ${err.message}`);
-      console.warn(`  using already-served release ${cachedTag} from public/.`);
-      return;
-    }
-    throw err;
-  }
-
-  // Already up to date? (marker matches and output is present)
-  if (!force && cachedTag === tag && haveOutput) {
+async function fetchHardware(release, force) {
+  const tag = release.tag_name;
+  if (!force && hardwareArtifactsPresent(PUBLIC, release)) {
     console.log(`✓ fetch-release: ${tag} already served — skipping (FETCH_RELEASE_FORCE=1 to refresh).`);
     return;
   }
@@ -530,25 +467,16 @@ async function main() {
   // Download (cached per tag) + extract into a fresh per-tag workspace.
   const cacheDir = join(CACHE, tag);
   const workDir = join(cacheDir, 'extract');
-  await rm(workDir, { recursive: true, force: true });
-  await mkdir(workDir, { recursive: true });
 
-  // Downloads are independent — fetch concurrently (cold builds are dominated by
-  // the ~18MB manual). Extraction is CPU-bound, so it stays sequential after.
+  // Download in parallel, then extract each archive into its own directory.
   const assets = presentAssets(release);
-  await Promise.all(assets.map(async ({ file }) => {
-    const zip = join(cacheDir, file);
-    if (force || !(await exists(zip))) {
-      console.log(`  ↓ ${file}`);
-      await download(pickAsset(release, file).browser_download_url, zip);
-    }
-  }));
+  await Promise.all(assets.map(({ file }) => cachedAsset(pickAsset(release, file), cacheDir, force)));
   for (const { file, extract } of assets) {
-    if (extract) unzip(join(cacheDir, file), join(workDir, dirName(file)));
+    if (extract) await extractFresh(join(cacheDir, file), join(workDir, dirName(file)));
   }
 
-  // Lay everything down fresh.
-  for (const dir of OWNED) await rm(dir, { recursive: true, force: true });
+  // Replace only the output directories owned by the hardware release.
+  for (const dir of HARDWARE_DIRS) await rm(dir, { recursive: true, force: true });
   await layDownManual(join(workDir, dirName(ASSET_MANUAL)));
   await layDownSourcing(join(workDir, dirName(ASSET_SOURCING)));
   for (const { file, download, repackage } of assets) {
@@ -556,13 +484,226 @@ async function main() {
     if (repackage) await repackageZip(join(cacheDir, file), join(PUBLIC, 'downloads', repackage), workDir);
   }
 
+  if (!hardwareFilesPresent(PUBLIC, release)) throw new Error(`Incomplete hardware files for ${tag}`);
   await writeFile(MARKER, tag + '\n');
   console.log(`✓ fetch-release: served ${tag} → /{en,zh}/hardware/{manual,sourcing-guide,extrusion-drawing}/ + /downloads/`);
 }
 
+// ── Galleries ──────────────────────────────────────────────────────────────
+
+// Fixed tags are updated in place, independently of the versioned hardware and PCB releases.
+const GALLERIES = {
+  hardware: { dir: 'gallery', folders: ['full', 'thumb'], match: /^.+\.webp$/, format: 'webp' },
+  pcb: {
+    dir: 'pcb-gallery',
+    folders: BOARDS.map((board) => board.toLowerCase()),
+    match: /^[^.].*\.jpg$/i,
+    format: 'jpeg',
+  },
+};
+
+async function galleryFiles(kind, folder) {
+  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const { folders, match } = GALLERIES[kind];
+  const files = (await walk(folder))
+    .map((file) => relative(folder, file))
+    .filter((file) => folders.includes(dirname(file)) && match.test(basename(file)));
+  if (!files.every((file) => hasFile(join(folder, file)))) return [];
+  if (kind === 'hardware') {
+    const paths = new Set(files);
+    // Every hardware thumbnail needs the full image with the same filename.
+    for (const file of files) {
+      const name = basename(file);
+      if (!folders.every((dir) => paths.has(join(dir, name)))) return [];
+    }
+  }
+  return files;
+}
+
+// Cache each gallery by the upload time of its ZIP. A failed refresh preserves the previous photos.
+export async function fetchGallery(kind, { force = false, root = ROOT } = {}) {
+  const { dir, format } = GALLERIES[kind];
+  const tag = `physiclaw-${kind}-gallery`;
+  const name = `physiclaw_${kind}_gallery.zip`;
+  const dest = join(root, 'src', 'assets', dir);
+  const marker = join(dest, '.gallery-version');
+  const release = await getReleaseByTag(tag, { optional: true });
+  if (!release) {
+    if (hasFile(marker)) await rm(dest, { recursive: true, force: true });
+    return;
+  }
+
+  const asset = pickAsset(release, name);
+  const version = String(asset.updated_at || asset.id);
+  const current = readVersion(marker);
+  if (!force && current === version && (await galleryFiles(kind, dest)).length) return;
+
+  const cache = join(root, '.release-cache', 'gallery');
+  const zip = await cachedAsset(asset, cache, force || current !== version);
+  const work = join(cache, dir);
+  await extractFresh(zip, work);
+  const files = await galleryFiles(kind, work);
+  if (!files.length) throw new Error(`no matching images in ${name}`);
+  const { default: sharp } = await import('sharp');
+  for (const file of files) {
+    const metadata = await sharp(join(work, file)).metadata();
+    if (metadata.format !== format) throw new Error(`expected a ${format.toUpperCase()} for ${file}`);
+  }
+  await rm(dest, { recursive: true, force: true });
+  for (const file of files) await copyInto(join(work, file), join(dest, file));
+  await writeFile(marker, version + '\n');
+  console.log(`✓ fetch-release: served ${files.length} image(s) → src/assets/${dir}/`);
+}
+
+// ── PCB bundles ────────────────────────────────────────────────────────────
+
+// Downloads are shared. Each language has its own routing and schematic pages.
+function boardPaths(publicDir, board) {
+  const { base, bundle, kit, jlc } = boardFiles(board);
+  const downloads = join(publicDir, base);
+  const viewers = LOCALES.map((lang) => ({
+    lang,
+    routing: join(publicDir, lang, base, 'routing/index.html'),
+    schematic: join(publicDir, lang, base, 'schematic/index.html'),
+  }));
+  return {
+    downloads,
+    bundle: join(downloads, bundle),
+    kit: join(downloads, kit),
+    jlcFiles: Object.values(jlc),
+    viewers,
+  };
+}
+
+export function pcbArtifactsPresent(publicDir = PUBLIC, release) {
+  const cached = readVersion(join(publicDir, PCB_PATH, '.release-version'));
+  if (!cached || (release && cached !== release.tag_name)) return false;
+  return BOARDS.every((board) => {
+    const { downloads, bundle, kit, jlcFiles, viewers } = boardPaths(publicDir, board);
+    return [bundle, kit].every(hasFile)
+      && jlcFiles.every((name) => hasFile(join(downloads, name)))
+      && viewers.every(({ routing, schematic }) => hasFile(routing) && hasFile(schematic));
+  });
+}
+
+export async function servePcbBundles(dir, { publicDir = PUBLIC, cache = CACHE, tag = 'main' } = {}) {
+  for (const board of BOARDS) {
+    const { downloads, bundle, kit, jlcFiles, viewers } = boardPaths(publicDir, board);
+    const zip = join(dir, basename(bundle));
+    const work = join(cache, 'pcb', board.toLowerCase());
+    await extractFresh(zip, work);
+
+    // Flatten only the four production files into the JLC ZIP.
+    const entries = [];
+    for (const name of jlcFiles) {
+      const data = await readFile(join(work, 'jlc', name));
+      if (!data.length) throw new Error(`Empty JLC file: ${name}`);
+      entries.push({ name, data });
+    }
+
+    await rm(downloads, { recursive: true, force: true });
+    await copyInto(zip, bundle);
+    for (const { name, data } of entries) await writeFile(join(downloads, name), data);
+    await writeFile(kit, buildZip(entries));
+
+    const design = join(work, 'design');
+    for (const { lang, routing } of viewers) {
+      await writeHtmlInto(join(design, `pcb-routing.${lang}.html`), routing);
+    }
+    // A relative link opens the routing viewer in the reader's language.
+    await writeHtmlInto(
+      join(design, 'schematic.html'),
+      viewers.map((page) => page.schematic),
+      (html) => html.replaceAll('pcb-routing.en.html#', '../routing/#'),
+    );
+  }
+  await writeFile(join(publicDir, PCB_PATH, '.release-version'), tag + '\n');
+}
+
+async function fetchPcbs(releases, force) {
+  const release = pickLatestRelease(releases, { prefix: PCB_PREFIX });
+  if (!release) {
+    throw new Error(`no release matching "${PCB_PREFIX}*" found in ${REPO}`);
+  }
+  const assets = BOARDS.map((board) => {
+    const { bundle } = boardPaths(PUBLIC, board);
+    return { bundle, asset: pickAsset(release, basename(bundle)) };
+  });
+  if (!force && pcbArtifactsPresent(PUBLIC, release)) {
+    const valid = await Promise.all(assets.map(({ bundle, asset }) => matchesAsset(bundle, asset)));
+    if (valid.every(Boolean)) return;
+  }
+  console.log(`• fetch-release: PCBs → ${release.tag_name}`);
+  const dir = join(CACHE, release.tag_name);
+  await Promise.all(assets.map(({ asset }) => cachedAsset(asset, dir, force)));
+  await servePcbBundles(dir, { tag: release.tag_name });
+}
+
+// ── Dev and build entry points ─────────────────────────────────────────────
+
+// Dev skips the network when both releases and both galleries are ready.
+export async function staticAssetsPresent(root = ROOT) {
+  const publicDir = join(root, 'public');
+  if (!hardwareArtifactsPresent(publicDir) || !pcbArtifactsPresent(publicDir)) return false;
+  for (const [kind, { dir }] of Object.entries(GALLERIES)) {
+    const folder = join(root, 'src/assets', dir);
+    if (!readVersion(join(folder, '.gallery-version'))) return false;
+    if (!(await galleryFiles(kind, folder)).length) return false;
+  }
+  return true;
+}
+
+export async function fetchReleases({ ifMissing = false } = {}) {
+  const pcbDir = process.env.PHYSICLAW_PCB_DIR;
+  // Local ZIPs also work when network fetches are disabled.
+  if (pcbDir) await servePcbBundles(pcbDir);
+  if (process.env.SKIP_FETCH_RELEASE) {
+    console.log('• fetch-release: SKIP_FETCH_RELEASE set — skipping.');
+    return;
+  }
+
+  const pinned = process.env.PHYSICLAW_RELEASE_TAG;
+  const force = !!process.env.FETCH_RELEASE_FORCE;
+  if (ifMissing && !force && !pinned && !pcbDir && await staticAssetsPresent()) return;
+
+  // Each gallery can fall back to cached photos or an empty page.
+  await Promise.all(Object.keys(GALLERIES).map(async (kind) => {
+    try {
+      await fetchGallery(kind, { force });
+    } catch (err) {
+      console.warn(`⚠ fetch-release: ${kind} gallery skipped — ${err.message}`);
+    }
+  }));
+
+  // Skip the release list only when both sources are explicit.
+  let releases;
+  let hardware;
+  try {
+    releases = pinned && pcbDir ? [] : await listReleases();
+    if (pinned) {
+      hardware = releases.find((release) => release.tag_name === pinned) ?? await getReleaseByTag(pinned);
+    } else {
+      hardware = pickLatestRelease(releases);
+    }
+    if (!hardware) {
+      throw new Error(`no release matching "${TAG_PREFIX}*" found in ${REPO}`);
+    }
+  } catch (err) {
+    const cachedTag = readVersion(MARKER);
+    if (force || (pinned && pinned !== cachedTag)) throw err;
+    if (!hardwareArtifactsPresent() || !pcbArtifactsPresent()) throw err;
+    console.warn(`⚠ fetch-release: ${err.message}`);
+    console.warn(`  using already-served release ${cachedTag} from public/.`);
+    return;
+  }
+
+  if (!pcbDir) await fetchPcbs(releases, force);
+  await fetchHardware(hardware, force);
+}
+
 const isMain = process.argv[1] === fileURLToPath(import.meta.url);
 if (isMain) {
-  main().catch((err) => {
+  fetchReleases().catch((err) => {
     console.error(`✗ fetch-release: ${err.message}`);
     process.exit(1);
   });

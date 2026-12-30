@@ -1,0 +1,40 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import { getImage } from 'astro:assets';
+import type { ImageMetadata } from 'astro';
+import Gallery from '../../../../../components/HardwareGallery.astro';
+import { BOARDS, PCB_PATH, boardPhotos } from '../../../../../pcb.mjs';
+
+export function getStaticPaths() {
+  const languages = ['en', 'zh'] as const;
+  return BOARDS.flatMap((board) => languages.map((lang) => ({
+    params: { lang, board: board.toLowerCase() },
+    props: { board, lang },
+  })));
+}
+
+const { board, lang } = Astro.props;
+const zh = lang === 'zh';
+const title = zh ? `${board} 实物照片` : `${board} Gallery`;
+const images = import.meta.glob<ImageMetadata>('/src/assets/pcb-gallery/*/*.[jJ][pP][gG]', {
+  eager: true,
+  import: 'default',
+});
+const files = boardPhotos(Object.keys(images), board.toLowerCase());
+const labels = new Map([['top', zh ? '正面' : 'Top'], ['bottom', zh ? '背面' : 'Bottom']]);
+const photos = await Promise.all(files.map(async ({ path, name }) => {
+  const image = images[path];
+  const thumb = await getImage({ src: image, width: Math.min(image.width, 800), format: 'webp' });
+  const label = labels.get(name.toLowerCase()) ?? name;
+  return {
+    thumb: { src: thumb.src, width: thumb.attributes.width, height: thumb.attributes.height },
+    fullSrc: image.src,
+    alt: `${board} · ${label}`,
+  };
+}));
+---
+
+<StarlightPage hasSidebar={false} frontmatter={{ title, tableOfContents: false }}>
+  <a href={`/${lang}/${PCB_PATH}/`}>{zh ? '← 返回 PCB' : '← Back to PCB'}</a>
+  <Gallery lang={lang} photos={photos} />
+</StarlightPage>

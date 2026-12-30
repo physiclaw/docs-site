@@ -83,6 +83,14 @@ test('injectComponentImports: still imports real usage next to a code example', 
   assert.match(out, /import \{ Steps \}/);
 });
 
+test('injectComponentImports: PCB and Starlight imports are independent', () => {
+  const text = `${FM}\n<CardGrid />\n\n| Design | <PcbFiles board="PCW-MC-01" kind="design" /> |`;
+  const out = injectComponentImports(text);
+  assert.match(out, /import PcbFiles from '\/src\/components\/PcbFiles.astro';/);
+  assert.match(out, /import \{ CardGrid \}/);
+  assert.equal(injectComponentImports(out), out);
+});
+
 // ── injectEditUrl(): point the edit link at the real source ──────────────────
 
 test('injectEditUrl: adds editUrl as the last frontmatter field', () => {

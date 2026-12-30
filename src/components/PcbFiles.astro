@@ -1,0 +1,58 @@
+---
+import { existsSync, readFileSync } from 'node:fs';
+import { BOARDS, PCB_PATH, boardFiles } from '../pcb.mjs';
+
+interface Props {
+  board: (typeof BOARDS)[number];
+  kind: 'project' | 'design' | 'photos' | 'kit' | 'uploads' | 'bundle';
+}
+
+const { board, kind } = Astro.props;
+const zh = Astro.url.pathname.startsWith('/zh/');
+const { base, bundle, kit, jlc } = boardFiles(board);
+const page = `/${zh ? 'zh' : 'en'}/${base}`;
+const downloads = `/${base}`;
+const repo = 'https://github.com/physiclaw/PhysiClaw';
+const marker = `public/${PCB_PATH}/.release-version`;
+const ref = kind === 'project' && existsSync(marker) ? readFileSync(marker, 'utf8').trim() : 'main';
+
+const links = {
+  project: [[zh ? 'KiCad 工程' : 'KiCad project', `${repo}/tree/${ref}/pcb/${board}/kicad`]],
+  design: [
+    [zh ? 'PCB 布线' : 'PCB routing', `${page}/routing/`],
+    [zh ? '原理图' : 'Schematic', `${page}/schematic/`],
+  ],
+  photos: [[zh ? '查看相册' : 'View gallery', `${page}/gallery/`]],
+  kit: [[kit, `${downloads}/${kit}`]],
+  uploads: [
+    ['Gerber', `${downloads}/${jlc.gerbers}`],
+    ['BOM', `${downloads}/${jlc.bom}`],
+    ['CPL', `${downloads}/${jlc.cpl}`],
+  ],
+  bundle: [[zh ? '下载 ZIP' : 'Download ZIP', `${downloads}/${bundle}`]],
+}[kind];
+const external = { target: '_blank', rel: 'noopener noreferrer' };
+const download = ['kit', 'bundle', 'uploads'].includes(kind);
+---
+
+<span class="pcb-files">
+  {links.map(([label, href], i) => (
+    <>{i > 0 && ' · '}<a href={href} {...(kind === 'project' ? external : {})} download={download}>{label}</a></>
+  ))}
+</span>
+
+<style>
+  :global(.sl-markdown-content table:has(.pcb-files)) {
+    display: table;
+    table-layout: fixed;
+  }
+  :global(.sl-markdown-content table:has(.pcb-files) th:first-child) {
+    width: 24%;
+  }
+  @media (max-width: 35rem) {
+    :global(.sl-markdown-content table:has(.pcb-files) :is(th, td)) {
+      padding: .5rem .25rem;
+      font-size: .75rem;
+    }
+  }
+</style>

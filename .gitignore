@@ -19,9 +19,13 @@ public/en/hardware/sourcing-guide
 public/zh/hardware/sourcing-guide
 public/en/hardware/extrusion-drawing
 public/zh/hardware/extrusion-drawing
+public/hardware/pcb
+public/en/hardware/pcb
+public/zh/hardware/pcb
 public/downloads
 public/.release-version
-# Build photos: fetched (pre-optimized) from the gallery release at build, never committed.
+# Build and PCB photos fetched from their fixed-tag releases.
 src/assets/gallery
+src/assets/pcb-gallery
 # The optimized zip produced locally by scripts/optimize-gallery.mjs for upload to the release.
 /physiclaw_hardware_gallery.zip

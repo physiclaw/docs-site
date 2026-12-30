@@ -12,8 +12,7 @@
 // the docs.json sidebar slugs resolve, without a custom loader. Non-markdown assets
 // are copied into every locale. The output dir is wiped first so builds are idempotent.
 //
-// Authors write import-free Markdown: .mdx files are preprocessed here to inject
-// the `@astrojs/starlight/components` import for whatever components they use.
+// Authors can use Starlight components and PcbFiles in MDX without writing imports.
 
 import { readdir, readFile, writeFile, mkdir, copyFile, rm, stat } from 'node:fs/promises';
 import { dirname, extname, join, relative, sep } from 'node:path';
@@ -49,28 +48,27 @@ const COMPONENT_TAG = new RegExp(
 );
 
 /**
- * Inject the `@astrojs/starlight/components` import for whichever components an
- * .mdx file references, right after its frontmatter. No-op when none are used
- * or an import is already present. Component tags shown inside code spans/blocks
- * are ignored — a lightweight heuristic that fits prose docs; reach for a remark
- * AST pass only if docs ever need finer control.
+ * Add missing Starlight and PCB imports after frontmatter. Ignore code examples.
  * @param {string} content
  * @returns {string}
  */
 export function injectComponentImports(content) {
-  if (/from ['"]@astrojs\/starlight\/components['"]/.test(content)) return content;
-
   const prose = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`]*`/g, '');
   const used = [...new Set(Array.from(prose.matchAll(COMPONENT_TAG), (m) => m[1]))].sort();
-  if (used.length === 0) return content;
-
-  const importLine = `import { ${used.join(', ')} } from '@astrojs/starlight/components';\n`;
+  let imports = '';
+  if (used.length && !/from ['"]@astrojs\/starlight\/components['"]/.test(prose)) {
+    imports += `import { ${used.join(', ')} } from '@astrojs/starlight/components';\n`;
+  }
+  if (/<PcbFiles\s/.test(prose) && !/^\s*import\s+PcbFiles\b/m.test(prose)) {
+    imports += "import PcbFiles from '/src/components/PcbFiles.astro';\n";
+  }
+  if (!imports) return content;
   const frontmatter = content.match(/^---\n[\s\S]*?\n---\n/);
   if (frontmatter) {
     const at = frontmatter[0].length;
-    return content.slice(0, at) + '\n' + importLine + content.slice(at);
+    return content.slice(0, at) + '\n' + imports + content.slice(at);
   }
-  return importLine + '\n' + content;
+  return imports + '\n' + content;
 }
 
 /**
